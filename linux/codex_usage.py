@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """Read-only Codex/Z.ai quota monitor for Linux, with an XFCE GenMon output mode.
 
-Python 3.10+; Z.ai's AES-GCM credential requires the `cryptography` package.
+Python 3.10+; legacy ZCode credentials require the `cryptography` package.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import fcntl
 import getpass
 import html
+from http.client import HTTPException
 import json
 import math
 import os
 from pathlib import Path
+import re
+import stat
 import tempfile
 import time
 from urllib import error, request
 
 CODEX_URL = 'https://chatgpt.com/backend-api/wham/usage'
 ZAI_URL = 'https://api.z.ai/api/monitor/usage/quota/limit'
+ZAI_KEY_MAX_BYTES = 16384
+ZAI_KEY_PATTERN = re.compile(rb'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\r?\n)?')
 REFRESH_SECONDS = 300
 COLORS = {'codex': '#4bd68a', 'zai': '#bd8aff'}
 NAMES = {'codex': 'Codex', 'zai': 'Z.ai'}
@@ -138,13 +144,55 @@ def decode_zai(stored, *, home=None, username=None, secret=None, require_api_key
         raise MonitorError('AUTH') from None
 
 
-def zai_credentials():
-    """Select a Z.ai API key or the exact Z.ai OAuth access-token record.
+def validate_zai_key_directory(fd, uid):
+    directory = os.fstat(fd)
+    if directory.st_uid not in (uid, 0) or directory.st_mode & 0o022:
+        raise MonitorError('AUTH')
 
-    The quota endpoint accepts the decrypted OAuth token directly.
-    Never infer its provider from plaintext or use a ZCode identity token.
-    """
-    credentials = read_json(Path.home() / '.zcode' / 'v2' / 'credentials.json')
+
+def read_zai_api_key(home):
+    """Return the explicit key, or None if its path is absent."""
+    try:
+        with ExitStack() as files:
+            # O_PATH pins each directory without requiring permission to list it.
+            directory_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+            directory_fd = os.open(home, directory_flags)
+            files.callback(os.close, directory_fd)
+            uid = os.geteuid()
+            validate_zai_key_directory(directory_fd, uid)
+            for name in ('.config', 'codex-usage-monitor'):
+                try:
+                    directory_fd = os.open(name, directory_flags, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    return None
+                files.callback(os.close, directory_fd)
+                validate_zai_key_directory(directory_fd, uid)
+            try:
+                fd = os.open('zai-api-key', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                             | os.O_NOCTTY, dir_fd=directory_fd)
+            except FileNotFoundError:
+                return None
+            files.callback(os.close, fd)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid
+                    or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)):
+                raise MonitorError('AUTH')
+            with os.fdopen(fd, 'rb', closefd=False) as source:
+                value = source.read(ZAI_KEY_MAX_BYTES + 1)
+    except OSError:
+        raise MonitorError('AUTH') from None
+    if len(value) > ZAI_KEY_MAX_BYTES or not ZAI_KEY_PATTERN.fullmatch(value):
+        raise MonitorError('AUTH')
+    return value.rstrip(b'\r\n').decode('ascii')
+
+
+def zai_credentials():
+    """Select the explicit API key, then the legacy ZCode credential."""
+    home = Path.home()
+    api_key = read_zai_api_key(home)
+    if api_key is not None:
+        return api_key
+    credentials = read_json(home / '.zcode' / 'v2' / 'credentials.json')
     manual = [value for name, value in credentials.items()
               if isinstance(name, str) and 'zai' in name.casefold()
               and name.endswith(':api-key') and isinstance(value, str)
@@ -159,12 +207,19 @@ def zai_credentials():
     return decode_zai(stored, require_api_key=False)
 
 
+class NoRedirect(request.HTTPRedirectHandler):
+    # urllib otherwise copies the Authorization header when following a redirect.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def http_json(url, token, extra_headers=None):
     headers = {'Authorization': f'Bearer {token}', 'User-Agent': 'codex-cli', 'Accept': 'application/json'}
     headers.update(extra_headers or {})
-    req = request.Request(url, headers=headers)
     try:
-        with request.urlopen(req, timeout=12) as response:
+        req = request.Request(url, headers=headers)
+        open_request = request.build_opener(NoRedirect()).open if url == ZAI_URL else request.urlopen
+        with open_request(req, timeout=12) as response:
             if int(response.headers.get('Content-Length', 0)) > 262144:
                 raise MonitorError('ERR')
             body = response.read(262145)
@@ -172,11 +227,14 @@ def http_json(url, token, extra_headers=None):
                 raise MonitorError('ERR')
             return json.loads(body)
     except error.HTTPError as exc:
-        raise MonitorError('AUTH' if exc.code in (401, 403) else '429' if exc.code == 429 else '5XX' if exc.code >= 500 else 'ERR') from None
+        with exc:
+            status = ('AUTH' if exc.code in (401, 403) else '429' if exc.code == 429
+                      else '5XX' if exc.code >= 500 else 'ERR')
     except (error.URLError, TimeoutError, OSError):
-        raise MonitorError('NET') from None
-    except (ValueError, UnicodeError):
-        raise MonitorError('ERR') from None
+        status = 'NET'
+    except (HTTPException, ValueError):
+        status = 'ERR'
+    raise MonitorError(status)
 
 
 def fetch(provider):
@@ -288,14 +346,19 @@ def render_genmon(snapshot):
 
 def check_credentials():
     path = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
-    zpath = Path.home() / '.zcode' / 'v2' / 'credentials.json'
+    home = Path.home()
+    zpath = home / '.zcode' / 'v2' / 'credentials.json'
+    try:
+        zai_key_status = 'absent' if read_zai_api_key(home) is None else 'valid'
+    except MonitorError:
+        zai_key_status = 'invalid'
     try:
         import cryptography  # noqa: F401
         installed = True
     except ImportError:
         installed = False
     return {'codex_auth_file': path.is_file(), 'zcode_credentials_file': zpath.is_file(),
-            'cryptography_installed': installed}
+            'zai_api_key_file': zai_key_status, 'cryptography_installed': installed}
 
 
 def main():

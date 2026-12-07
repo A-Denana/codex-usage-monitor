@@ -4,8 +4,8 @@ This is a **read-only Linux implementation** for **Codex + Z.ai**. It does not r
 
 ## Requirements
 
-- Linux, Python 3.10+, signed-in Codex CLI and ZCode (on **this Linux user account**)
-- `cryptography` Python package for reading ZCode's AES-256-GCM credentials
+- Linux, Python 3.10+, a signed-in Codex CLI, and either a native Z.ai API key or a signed-in ZCode on this Linux account
+- `cryptography` Python package only when using ZCode authentication
 - XFCE and `xfce4-genmon-plugin` only if using the panel display
 - HTTPS access to the quota endpoints; no extra provider subscription or API purchase
 
@@ -39,23 +39,29 @@ python3 linux/codex_usage.py --json --refresh       # explicitly bypass cache
 python3 -m unittest discover -s linux/tests -v     # offline tests
 ```
 
-Run `--json` with the venv Python if `cryptography` is not installed system-wide.
+For ZCode authentication, use the venv Python if `cryptography` is missing system-wide.
 
 ## Quota display
 
 - `5h` is the short session window; `7d` is the weekly window. Percentages are **USED**, not remaining.
 - `--` means the service didn't return that window; it does **not** mean 0% used.
 - `*` means the last request failed and the displayed values are **stale**.
-- `AUTH`: missing/expired/undecryptable credentials; `DEPS`: missing `cryptography`; `NET`: network; `429`: rate limited; `5XX`: server error; `ERR`: other failure.
+- `AUTH` covers missing, invalid, expired, or undecryptable credentials. `DEPS` indicates missing `cryptography`, `NET` a network failure, `429` rate limiting, `5XX` a server error, and `ERR` other failures.
 - Hover over the panel to see reset times, update time and error status. To refresh explicitly, run `--json --refresh`; do not put `--refresh` in GenMon's recurring command.
 
 ## Credentials and privacy
 
-The monitor reads `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`) and `~/.zcode/v2/credentials.json`, and sends bearer tokens **only to the respective service usage endpoints** over HTTPS. The encrypted ZCode key is derived using Linux's credential fallback (`zcode-credential-fallback:linux:<home>:<username>`) unless the existing `ZCODE_CREDENTIAL_SECRET` environment variable is set. **Do not copy encrypted ZCode credentials from Windows:** sign in directly on Linux. If ZCode used a custom secret during login, that same secret must be available in the GenMon process environment; never paste it into the GenMon command or commit it.
+Codex reads `$CODEX_HOME/auth.json` (or `~/.codex/auth.json`). Z.ai sends its selected credential as a bearer header over HTTPS to `GET https://api.z.ai/api/monitor/usage/quota/limit` and rejects redirects.
 
 Only quota percentages, reset timestamps, sanitized error categories, and last-update timestamps are cached under `~/.cache/codex-usage-monitor/` (or `$XDG_CACHE_HOME`), with user-only permissions. Tokens are never saved by this monitor. It never refreshes, rewrites, or uploads credential files and does not send telemetry. Python cannot guarantee zeroization of its in-memory strings; do not use this on untrusted shared hosts. HTTP proxies inherited from your Linux environment should also be trusted.
 
-## Linux ZCode OAuth and API-key credentials
+## Linux Z.ai authentication
+
+The preferred source is `~/.config/codex-usage-monitor/zai-api-key`. Put the API key in the file using a private editor or secret manager, and keep the file mode at `0600` (`0400` also works). The monitor requires a regular file owned by its effective user. It rejects symlinks at the key and at each directory from the home directory through `~/.config/codex-usage-monitor`. These directories must be owned by the effective user or root and have no group or other write bits. Search permission is sufficient for directory traversal.
+
+The file contains one `id.secret` value, with nonempty segments using ASCII letters, digits, underscores, or hyphens. A single trailing LF or CRLF is optional. The size limit is 16 KiB including the line ending. Keep the key out of command arguments and shell history.
+
+An unreadable or invalid explicit path produces `AUTH` without attempting ZCode authentication. If the explicit path is absent, the monitor reads `~/.zcode/v2/credentials.json`. The offline `--check` command reports the explicit file as `valid`, `absent`, or `invalid`. A `valid` result means the file passed local checks. Use `--json --refresh` to verify service acceptance or pick up a credential change before the cache expires.
 
 ZCode account login stores an encrypted `oauth:zai:access_token` record, while
 manual API-key login may also store a provider-specific `:api-key` record. The
@@ -63,18 +69,12 @@ Linux adapter supports both modes:
 
 - If exactly one Z.ai-labeled `:api-key` exists, decrypt and use it with the
   quota API. Multiple matching manual keys fail closed with `AUTH`.
-- Otherwise decrypt **only** the exact `oauth:zai:access_token` entry (without
-  imposing API-key syntax), then send that access token **directly** to
-  `GET https://api.z.ai/api/monitor/usage/quota/limit`. This flow was confirmed
-  with a real ZCode Linux account on November 10, 2026 (9% used in 5 hours,
-  90% used weekly). No extra login-exchange request is needed.
+- Otherwise decrypt the exact `oauth:zai:access_token` entry and send its opaque
+  access token directly to the quota API.
 - The adapter never uses `zcodejwttoken` (ZCode platform identity) or other
   providers' entries as a Z.ai bearer token.
 
-If the quota endpoint returns a non-success response, report `AUTH` or the
-appropriate sanitized error; do not invent percentages. Do not paste tokens,
-encrypted credentials or response bodies into chat or issues. No credentials
-or bearer tokens are saved to disk by the monitor.
+ZCode decryption derives its key from `zcode-credential-fallback:linux:<home>:<username>` unless `ZCODE_CREDENTIAL_SECRET` is set. Sign in directly on Linux. If ZCode used a custom secret at login, make that same secret available in the GenMon process environment.
 
 ## Status and limits
 
